@@ -21,6 +21,7 @@
 #include <ipmid/types.hpp>
 #include <phosphor-logging/log.hpp>
 #include <sdbusplus/bus/match.hpp>
+#include <xyz/openbmc_project/Logging/Entry/server.hpp>
 
 #include <cstdio>
 #include <cstring>
@@ -456,6 +457,46 @@ void updateIpmiFromAssociation(
     const DbusInterfaceMap& sensorMap, uint8_t& entityId,
     uint8_t& entityInstance);
 
+constexpr uint8_t thresholdEventReadingType = 0x01;
+
+enum class ThresholdOffset : uint8_t
+{
+    lowerNonCriticalGoingLow = 0x00,
+    lowerCriticalGoingLow = 0x02,
+    lowerNonRecoverableGoingLow = 0x04,
+    upperNonCriticalGoingHigh = 0x07,
+    upperCriticalGoingHigh = 0x09,
+    upperNonRecoverableGoingHigh = 0x0b,
+};
+
+inline sdbusplus::xyz::openbmc_project::Logging::server::Entry::Level
+    getSelEventSeverity(uint8_t eventReadingType, uint8_t offset, bool asserted)
+{
+    using Level =
+        sdbusplus::xyz::openbmc_project::Logging::server::Entry::Level;
+
+    if (eventReadingType != thresholdEventReadingType || !asserted)
+    {
+        return Level::Informational;
+    }
+
+    switch (static_cast<ThresholdOffset>(offset))
+    {
+        case ThresholdOffset::lowerNonCriticalGoingLow:
+        case ThresholdOffset::upperNonCriticalGoingHigh:
+            return Level::Warning;
+        case ThresholdOffset::lowerCriticalGoingLow:
+        case ThresholdOffset::upperCriticalGoingHigh:
+            return Level::Critical;
+        case ThresholdOffset::lowerNonRecoverableGoingLow:
+        case ThresholdOffset::upperNonRecoverableGoingHigh:
+            return Level::Alert;
+        default:
+            return Level::Informational;
+    }
+}
+
 std::string getSelEventMessage(const std::string& sensorPath,
-                               std::array<uint8_t, eventDataSize>& eventData);
+                               std::array<uint8_t, eventDataSize>& eventData,
+                               bool asserted);
 } // namespace ipmi
