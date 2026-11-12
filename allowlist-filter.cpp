@@ -15,11 +15,6 @@
  * limitations under the License.
  */
 
-#include <sys/inotify.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#include <boost/asio/posix/stream_descriptor.hpp>
 #include <ipmiallowlist.hpp>
 #include <ipmid/api.hpp>
 #include <ipmid/utils.hpp>
@@ -28,7 +23,11 @@
 #include <xyz/openbmc_project/Control/Security/RestrictionMode/server.hpp>
 
 #include <algorithm>
-#include <array>
+#include <functional>
+#include <map>
+#include <string>
+#include <variant>
+#include <vector>
 
 using namespace sdbusplus::xyz::openbmc_project::Control::Security::server;
 
@@ -48,7 +47,7 @@ class AllowlistFilter
 {
   public:
     AllowlistFilter();
-    ~AllowlistFilter();
+    ~AllowlistFilter() = default;
     AllowlistFilter(const AllowlistFilter&) = delete;
     AllowlistFilter(AllowlistFilter&&) = delete;
     AllowlistFilter& operator=(const AllowlistFilter&) = delete;
@@ -56,9 +55,13 @@ class AllowlistFilter
 
   private:
     void postInit();
-    void startPostCompleteFileWatch();
-    void armInotifyRead();
+    void cacheOsState();
+    void handleOsStateChange(sdbusplus::message_t& m);
+    void updateOsState(const std::string& value);
     void cacheRestrictedMode();
+    void readStringProperty(const char* path, const char* intf,
+                            const char* prop,
+                            std::function<void(const std::string&)> onValue);
     void handleRestrictedModeChange(sdbusplus::message_t& m);
     void updateRestrictionMode(const std::string& value);
     ipmi::Cc filterMessage(ipmi::message::Request::ptr request);
@@ -73,24 +76,26 @@ class AllowlistFilter
         RestrictionMode::Modes::ProvisionedHostDisabled;
 
     RestrictionMode::Modes restrictionMode = restrictionModeNone;
+    // Enforce the allowlist until OperatingSystemState says the host is
+    // off or in POST.
     bool postCompleted = true;
     int channelSMM = -1;
     std::shared_ptr<sdbusplus::asio::connection> bus;
     std::unique_ptr<sdbusplus::bus::match_t> modeChangeMatch;
     std::unique_ptr<sdbusplus::bus::match_t> modeIntfAddedMatch;
-    // inotify-based file watch (persistent)
-    int inotifyFd{-1};
-    int inotifyWd{-1};
-    std::unique_ptr<boost::asio::posix::stream_descriptor> inotifyStream;
-    std::array<char, 4096> inotifyBuf{};
+    std::unique_ptr<sdbusplus::bus::match_t> osStateChangeMatch;
+    std::unique_ptr<sdbusplus::bus::match_t> osStateIntfAddedMatch;
 
-    static constexpr const char restrictionModeIntf[] =
+    static constexpr const char* restrictionModeIntf =
         "xyz.openbmc_project.Control.Security.RestrictionMode";
     static constexpr const char* restrictionModePath =
         "/xyz/openbmc_project/control/host0/restriction_mode";
-    static constexpr const char* postCompleteDir = "/run/bmc-state";
-    static constexpr const char* postCompleteFile =
-        "/run/bmc-state/CPU_BOOT_DONE-I";
+    static constexpr const char* osStateIntf =
+        "xyz.openbmc_project.State.OperatingSystem.Status";
+    static constexpr const char* osStatePath =
+        "/xyz/openbmc_project/state/host0";
+    static constexpr const char* osStateInactive =
+        "xyz.openbmc_project.State.OperatingSystem.Status.OSStatus.Inactive";
 };
 
 /**
@@ -151,58 +156,56 @@ AllowlistFilter::AllowlistFilter()
     });
 }
 
-AllowlistFilter::~AllowlistFilter()
+/**
+ * @brief Read a string property without blocking the event loop.
+ *
+ * Looks up the owning service through the object mapper, then reads the
+ * property. On failure the current cached value is kept.
+ */
+void AllowlistFilter::readStringProperty(
+    const char* path, const char* intf, const char* prop,
+    std::function<void(const std::string&)> onValue)
 {
-    // Cancel asio descriptor first to stop any pending reads
-    if (inotifyStream)
-    {
-        boost::system::error_code ec;
-        inotifyStream->cancel(ec);
-        inotifyStream->release();
-        inotifyStream.reset();
-    }
-
-    // Remove watch if installed
-    if (inotifyWd >= 0 && inotifyFd >= 0)
-    {
-        inotify_rm_watch(inotifyFd, inotifyWd);
-        inotifyWd = -1;
-    }
-
-    // Close fd if open
-    if (inotifyFd >= 0)
-    {
-        close(inotifyFd);
-        inotifyFd = -1;
-    }
+    bus->async_method_call(
+        [this, path, intf, prop, onValue = std::move(onValue)](
+            const boost::system::error_code& ec,
+            const std::map<std::string, std::vector<std::string>>& objects) {
+        if (ec || objects.empty())
+        {
+            lg2::info("{INTF} not available yet on {PATH}", "INTF", intf,
+                      "PATH", path);
+            return;
+        }
+        bus->async_method_call(
+            [intf, prop, onValue](const boost::system::error_code& ec2,
+                                  const std::variant<std::string>& value) {
+            if (ec2)
+            {
+                lg2::error("Failed to read {INTF}.{PROP}: {ERR}", "INTF", intf,
+                           "PROP", prop, "ERR", ec2.message());
+                return;
+            }
+            onValue(std::get<std::string>(value));
+        },
+            objects.begin()->first, path, "org.freedesktop.DBus.Properties",
+            "Get", intf, prop);
+    },
+        "xyz.openbmc_project.ObjectMapper",
+        "/xyz/openbmc_project/object_mapper",
+        "xyz.openbmc_project.ObjectMapper", "GetObject", path,
+        std::vector<std::string>{intf});
 }
 
 /**
  * @brief Cache the restricted mode.
  *
- * Reads RestrictionMode from D-Bus
- * (xyz.openbmc_project.Control.Security.RestrictionMode) and updates internal
- * state.
+ * Reads RestrictionMode from D-Bus; it stays None until the read succeeds.
  */
 void AllowlistFilter::cacheRestrictedMode()
 {
-    try
-    {
-        auto service =
-            ipmi::getService(*bus, restrictionModeIntf, restrictionModePath);
-        ipmi::Value v = ipmi::getDbusProperty(
-            *bus, service, restrictionModePath, restrictionModeIntf,
-            "RestrictionMode");
-        auto& mode = std::get<std::string>(v);
-        restrictionMode = RestrictionMode::convertModesFromString(mode);
-        lg2::info("Read restriction mode: {MODE}", "MODE",
-                  static_cast<int>(restrictionMode));
-    }
-    catch (const std::exception&)
-    {
-        lg2::error("Could not initialize RestrictionMode, "
-                   "defaulting to RestrictionMode::None");
-    }
+    readStringProperty(
+        restrictionModePath, restrictionModeIntf, "RestrictionMode",
+        [this](const std::string& mode) { updateRestrictionMode(mode); });
 }
 
 /**
@@ -261,96 +264,59 @@ void AllowlistFilter::handleRestrictedModeChange(sdbusplus::message_t& m)
 }
 
 /**
- * @brief Start watching the POST complete file using inotify
+ * @brief Track POST complete from the host OperatingSystemState.
  *
- * Creates an inotify instance, adds a watch for the POST complete file, and
- * starts the asynchronous read operation.
+ * Inactive means the host is off or in POST; any other state means POST
+ * has completed.
  */
-void AllowlistFilter::startPostCompleteFileWatch()
+void AllowlistFilter::updateOsState(const std::string& value)
 {
-    // Create inotify (non-blocking)
-    inotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (inotifyFd < 0)
+    bool completed = (value != osStateInactive);
+    if (completed != postCompleted)
     {
-        lg2::error("inotify_init1 failed");
-        return;
+        postCompleted = completed;
+        lg2::info(postCompleted ? "Updated to POST Complete"
+                                : "Updated to !POST Complete");
     }
-
-    // Watch directory for create/move-in/delete/move-out
-    inotifyWd = inotify_add_watch(
-        inotifyFd, postCompleteDir,
-        IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM);
-    if (inotifyWd < 0)
-    {
-        lg2::error("inotify_add_watch failed for {DIR}", "DIR",
-                   postCompleteDir);
-        close(inotifyFd);
-        inotifyFd = -1;
-        return;
-    }
-
-    // Race-window close: check once after installing watch
-    struct stat st{};
-    if (stat(postCompleteFile, &st) == 0)
-    {
-        if (!postCompleted)
-        {
-            postCompleted = true;
-            lg2::info("Updated to POST Complete (created during watch setup)");
-        }
-    }
-    else
-    {
-        if (postCompleted)
-        {
-            postCompleted = false;
-            lg2::info("Updated to !POST Complete (file absent at start)");
-        }
-    }
-
-    inotifyStream = std::make_unique<boost::asio::posix::stream_descriptor>(
-        bus->get_io_context(), inotifyFd);
-    armInotifyRead();
 }
 
-/**
- * @brief Arm the inotify read operation.
- *
- * Asynchronously reads any inotify events and updates postCompleted
- * by checking the file existence with stat().
- */
-void AllowlistFilter::armInotifyRead()
+void AllowlistFilter::cacheOsState()
 {
-    if (!inotifyStream)
-    {
-        return;
-    }
+    readStringProperty(
+        osStatePath, osStateIntf, "OperatingSystemState",
+        [this](const std::string& state) { updateOsState(state); });
+}
 
-    inotifyStream->async_read_some(
-        boost::asio::buffer(inotifyBuf),
-        [this](const boost::system::error_code& ec, std::size_t /*bytes*/) {
-        if (ec)
+void AllowlistFilter::handleOsStateChange(sdbusplus::message_t& m)
+{
+    std::string signal = m.get_member();
+    if (signal == "PropertiesChanged")
+    {
+        std::string intf;
+        PropertyMap propertyList;
+        m.read(intf, propertyList);
+        auto itr = propertyList.find("OperatingSystemState");
+        if (itr != propertyList.end())
         {
-            if (ec != boost::asio::error::operation_aborted)
-            {
-                lg2::error("inotify async_read error");
-            }
+            updateOsState(std::get<std::string>(itr->second));
+        }
+    }
+    else if (signal == "InterfacesAdded")
+    {
+        sdbusplus::object_path path;
+        DbusInterfaceMap objects;
+        m.read(path, objects);
+        auto intfItr = objects.find(osStateIntf);
+        if (intfItr == objects.end())
+        {
             return;
         }
-
-        // check if the POST complete file exists
-        struct stat st{};
-        bool exists = (stat(postCompleteFile, &st) == 0);
-        if (exists != postCompleted)
+        auto itr = intfItr->second.find("OperatingSystemState");
+        if (itr != intfItr->second.end())
         {
-            postCompleted = exists;
-            lg2::info(postCompleted ? "Updated to POST Complete"
-                                    : "Updated to !POST Complete");
+            updateOsState(std::get<std::string>(itr->second));
         }
-
-        // Re-arm for the next event
-        armInotifyRead();
-    });
+    }
 }
 
 /**
@@ -380,11 +346,16 @@ void AllowlistFilter::postInit()
         *bus, filterStrModeIntfAdd,
         [this](sdbusplus::message_t& m) { handleRestrictedModeChange(m); });
 
-    // Initialize restricted mode
-    cacheRestrictedMode();
+    osStateChangeMatch = std::make_unique<sdbusplus::bus::match_t>(
+        *bus, rules::propertiesChanged(osStatePath, osStateIntf),
+        [this](sdbusplus::message_t& m) { handleOsStateChange(m); });
 
-    // Start watching the POST complete file using inotify
-    startPostCompleteFileWatch();
+    osStateIntfAddedMatch = std::make_unique<sdbusplus::bus::match_t>(
+        *bus, rules::interfacesAdded() + rules::argNpath(0, osStatePath),
+        [this](sdbusplus::message_t& m) { handleOsStateChange(m); });
+
+    cacheRestrictedMode();
+    cacheOsState();
 }
 
 /**
