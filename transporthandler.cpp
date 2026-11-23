@@ -299,6 +299,33 @@ void createIfAddr(sdbusplus::bus_t& bus, const ChannelParams& params,
     bus.call_noreply(newreq);
 }
 
+/** @brief Replaces an existing static address on the interface in one step.
+ *         phosphor-networkd validates the new address before removing the
+ *         old one, so a rejected request leaves the old address in place.
+ *
+ *  @param[in] bus      - The bus object used for lookups
+ *  @param[in] params   - The parameters for the channel
+ *  @param[in] existing - The object path of the static address to replace
+ *  @param[in] address  - The address of the new IP
+ *  @param[in] prefix   - The prefix of the new IP
+ */
+template <int family>
+void replaceIfAddr(sdbusplus::bus_t& bus, const ChannelParams& params,
+                   const std::string& existing,
+                   typename AddrFamily<family>::addr address, uint8_t prefix)
+{
+    auto newreq = bus.new_method_call(
+        params.service.c_str(), params.logicalPath.c_str(), INTF_IP_CREATE,
+        "ReplaceIP");
+    std::string protocol =
+        sdbusplus::common::xyz::openbmc_project::network::convertForMessage(
+            AddrFamily<family>::protocol);
+    stdplus::ToStrHandle<stdplus::ToStr<typename AddrFamily<family>::addr>> tsh;
+    newreq.append(sdbusplus::message::object_path(existing), protocol,
+                  tsh(address), prefix, "");
+    bus.call_noreply(newreq);
+}
+
 /** @brief Gets the IPv4 address to report for IPMI LAN parameters
  *
  *  @param[in] bus    - The bus object used for lookups
@@ -385,9 +412,9 @@ auto getIfAddr4Static(sdbusplus::bus_t& bus, const ChannelParams& params)
  * 2. When setting a subnet mask/prefix length (address is nullopt, prefix
  * parameter has value)
  *
- * In both cases, we need to delete any existing IP object and create a new one
- * with the updated parameters. This is because network configuration changes
- * require recreating the IP object with the new settings.
+ * In both cases an existing static IP object is replaced with ReplaceIP, which
+ * validates the new settings before removing the old object. If there is no
+ * static IP yet, a new one is created. An address of 0.0.0.0 removes it.
  *
  * @param[in] bus - The bus to use for D-Bus communication
  * @param[in] params - The channel parameters
@@ -411,14 +438,25 @@ void reconfigureIfAddr4(sdbusplus::bus_t& bus, const ChannelParams& params,
     {
         addr = ifaddr->address;
         fallbackPrefix = ifaddr->prefix;
-        deleteObjectIfExists(bus, params.service, ifaddr->path);
     }
     addr = address.value_or(addr);
-    if (addr != stdplus::In4Addr{})
+    if (addr == stdplus::In4Addr{})
     {
-        createIfAddr<AF_INET>(bus, params, addr,
-                              prefix.value_or(fallbackPrefix));
+        // 0.0.0.0 clears the static address
+        if (ifaddr)
+        {
+            deleteObjectIfExists(bus, params.service, ifaddr->path);
+        }
+        return;
     }
+    if (ifaddr)
+    {
+        // Replace in one step, so a rejected address keeps the old one
+        replaceIfAddr<AF_INET>(
+            bus, params, ifaddr->path, addr, prefix.value_or(fallbackPrefix));
+        return;
+    }
+    createIfAddr<AF_INET>(bus, params, addr, prefix.value_or(fallbackPrefix));
 }
 
 template <int family>
@@ -492,7 +530,13 @@ void deconfigureIfAddr6(sdbusplus::bus_t& bus, const ChannelParams& params,
 void reconfigureIfAddr6(sdbusplus::bus_t& bus, const ChannelParams& params,
                         uint8_t idx, stdplus::In6Addr address, uint8_t prefix)
 {
-    deconfigureIfAddr6(bus, params, idx);
+    auto ifaddr = getIfAddr<AF_INET6>(bus, params, idx, originsV6Static);
+    if (ifaddr)
+    {
+        // Replace in one step, so a rejected address keeps the old one
+        replaceIfAddr<AF_INET6>(bus, params, ifaddr->path, address, prefix);
+        return;
+    }
     createIfAddr<AF_INET6>(bus, params, address, prefix);
 }
 
