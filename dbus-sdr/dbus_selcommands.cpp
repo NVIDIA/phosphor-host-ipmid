@@ -46,8 +46,6 @@ constexpr auto logEntryIntf = "xyz.openbmc_project.Logging.Entry";
 
 void registerStorageFunctions() __attribute__((constructor));
 
-constexpr uint8_t firstEntryId = 1;
-
 using InternalFailure =
     sdbusplus::xyz::openbmc_project::Common::Error::InternalFailure;
 using namespace phosphor::logging;
@@ -901,33 +899,50 @@ ipmi::RspType<uint16_t // recordID of the Added SEL entry
                 std::filesystem::path(objpath).filename().string();
         }
 
+        sdbusplus::object_path entryPath;
+        ipmi::sel::internal::entryDataMap entryData;
         try
         {
             auto service = ipmi::getService(bus, logInterface, logObjPath);
             auto method = bus.new_method_call(
                 service.c_str(), logObjPath, logInterface, "Create");
             method.append(messageID, sevLvl, addData);
-            bus.call_noreply(method);
+            bus.call(method).read(entryPath);
+
+            // phosphor-logging returns "/" when the entry is dropped at
+            // capacity.
+            if (entryPath.str == "/")
+            {
+                return ipmi::responseOutOfSpace();
+            }
+
+            // The mapper may not know the new entry yet, so read it from the
+            // service that created it.
+            auto getAll = bus.new_method_call(
+                service.c_str(), entryPath.str.c_str(), dbusProperty, "GetAll");
+            getAll.append(logEntryIntf);
+            bus.call(getAll).read(entryData);
         }
         catch (const std::exception& e)
         {
             std::cerr << "Failed to create D-Bus log entry for SEL, ERROR="
                       << e.what() << "\n";
+            return ipmi::responseUnspecifiedError();
         }
+
+        // phosphor-logging assigns the SEL record ID, so report the one that
+        // was stored rather than predicting it from the cache.
+        auto entry = parseLoggingEntry(entryPath.str, &entryData);
+        if (!entry)
+        {
+            return ipmi::responseUnspecifiedError();
+        }
+        recordID = entry->first;
     }
     else
         return ipmi::responseUnspecifiedError();
 
-    if (selCacheMap.empty())
-    {
-        recordID = firstEntryId;
-        return ipmi::responseSuccess(recordID);
-    }
-
-    auto beginIter = selCacheMap.rbegin();
-    recordID = beginIter->first;
-
-    return ipmi::responseSuccess(++recordID);
+    return ipmi::responseSuccess(recordID);
 }
 
 ipmi::RspType<uint32_t> ipmiStorageGetSELTime()
