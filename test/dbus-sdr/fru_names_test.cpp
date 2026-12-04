@@ -269,26 +269,34 @@ TEST(FruNames, IdenticalLatin1NameDoesNotGenerateRepeatedReplacements)
 TEST(FruNames, EarlierInventoryPathReplacesPublishedChassisAlias)
 {
     FruNames names;
-    const FruNames::Source chassis{"example.Inventory", "/inventory/system/chassis/Chassis_0"};
-    const FruNames::Source board{"example.Inventory", "/inventory/system/board/PDB_0"};
+    const FruNames::Source chassis{
+        "example.Inventory", "/inventory/system/chassis/Chassis_0"};
+    const FruNames::Source board{
+        "example.Inventory", "/inventory/system/board/PDB_0"};
     ASSERT_EQ(names.commit(names.begin(chassis), location, "Chassis_0"), true);
     auto previous = view();
-    ASSERT_EQ(previous.refreshFruNames(previous.fruDirectory, names.resolved()), 1u);
+    ASSERT_EQ(previous.refreshFruNames(previous.fruDirectory, names.resolved()),
+              1u);
     ASSERT_EQ(label(previous), "Chassis_0");
     ASSERT_EQ(names.commit(names.begin(board), location, "PDB_0"), true);
     auto next = previous;
-    EXPECT_EQ(next.refreshFruNames(next.fruDirectory, names.resolved(), &previous), 1u);
+    EXPECT_EQ(
+        next.refreshFruNames(next.fruDirectory, names.resolved(), &previous),
+        1u);
     EXPECT_EQ(label(next), "PDB_0");
     auto rebuilt = view(3, "PDB_0");
-    ASSERT_TRUE(rebuilt.refreshFruNames(rebuilt.fruDirectory, names.resolved(), &next));
+    ASSERT_TRUE(
+        rebuilt.refreshFruNames(rebuilt.fruDirectory, names.resolved(), &next));
     EXPECT_EQ(label(rebuilt), "PDB_0");
 }
 
 TEST(FruNames, InventoryPathPrecedesProviderNameAndAcquisitionOrder)
 {
     FruNames names;
-    const FruNames::Source chassis{"a.Inventory", "/inventory/system/chassis/Chassis_0"};
-    const FruNames::Source board{"z.Inventory", "/inventory/system/board/PDB_0"};
+    const FruNames::Source chassis{
+        "a.Inventory", "/inventory/system/chassis/Chassis_0"};
+    const FruNames::Source board{
+        "z.Inventory", "/inventory/system/board/PDB_0"};
     ASSERT_EQ(names.commit(names.begin(board), location, "PDB_0"), true);
     ASSERT_EQ(names.commit(names.begin(chassis), location, "Chassis_0"), true);
     EXPECT_EQ(names.resolved().at(location), "PDB_0");
