@@ -97,25 +97,22 @@ class FruNames
     std::map<FruLocation, std::string> resolved() const
     {
         std::map<FruLocation, std::string> result;
-        std::map<FruLocation, bool> conflicts;
+        // Match getFruSdrs(): inventory object path first, then provider.
+        // Several inventory views can legitimately name one physical EEPROM.
+        // Recompute the winner when a preferred path arrives rather than
+        // treating competing views as an unavailable metadata acquisition.
+        std::map<Source, const Entry*> ordered;
         for (const auto& [source, entry] : entries)
         {
-            auto [it, inserted] = result.emplace(entry.location, entry.name);
-            if (!inserted && it->second != entry.name)
-            {
-                conflicts[entry.location] = true;
-            }
+            ordered.emplace(Source{source.second, source.first}, &entry);
         }
-        for (const auto& [location, conflict] : conflicts)
+        for (const auto& [source, entry] : ordered)
         {
-            result.erase(location);
+            result.try_emplace(entry->location, entry->name);
         }
         for (const auto& location : retiredLocations)
         {
-            if (!conflicts.contains(location))
-            {
-                result.try_emplace(location, "");
-            }
+            result.try_emplace(location, "");
         }
         return result;
     }
