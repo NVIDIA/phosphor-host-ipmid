@@ -899,7 +899,7 @@ ipmi::RspType<uint16_t // recordID of the Added SEL entry
                 std::filesystem::path(objpath).filename().string();
         }
 
-        sdbusplus::object_path entryPath;
+        sdbusplus::message::object_path entryPath;
         ipmi::sel::internal::entryDataMap entryData;
         try
         {
