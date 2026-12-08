@@ -23,6 +23,16 @@ if not gtest.found() or not gmock.found()
 endif
 
 test(
+    'dbus-sdr/sel_sensor_identity',
+    executable(
+        'dbus-sdr_sel_sensor_identity',
+        'dbus-sdr/sel_sensor_identity_test.cpp',
+        include_directories: root_inc,
+        dependencies: gtest,
+    ),
+)
+
+test(
     'dbus-sdr/stable_ids',
     executable(
         'dbus-sdr_stable_ids',
