@@ -8,6 +8,6 @@ Checks: '-*,
 
 CheckOptions: []
 
-HeaderFilterRegex: ^(?!/usr/).*
+HeaderFilterRegex: ^(../|/data/).*
 
 WarningsAsErrors: '*'
