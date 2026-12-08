@@ -2,6 +2,7 @@
 
 #include "commonselutility.hpp"
 #include "dbus-sdr/sdrutils.hpp"
+#include "dbus-sdr/sel_sensor_identity.hpp"
 #include "dbus-sdr/storagecommands.hpp"
 #include "xyz/openbmc_project/Logging/Entry/server.hpp"
 
@@ -281,22 +282,23 @@ std::optional<std::pair<uint16_t, SELEntry>> parseLoggingEntry(
     return std::nullopt;
 }
 
-static uint8_t getSelSensorNumber(const SELEntry& selEntry)
+static ipmi::sel::SensorIdentity getSelSensorIdentity(const SELEntry& selEntry)
 {
-    uint8_t loggedNumber = selEntry.record.eventRecord.sensorNum;
-    if (selEntry.sensorPath.empty() || loggedNumber == DEFALUT_SENSOR_NUMBER)
+    const auto& record = selEntry.record.eventRecord;
+    if (selEntry.sensorPath.empty())
     {
-        return loggedNumber;
+        return {record.generatorID, record.sensorNum};
     }
     try
     {
-        // A sensor that is not in the tree gives 0xffff, reported as 0xff.
-        return static_cast<uint8_t>(
-            getSensorNumberFromPath(selEntry.sensorPath));
+        // Resolve saved paths even when the logger had no sensor mapping.
+        // Keep the sensor number and its LUN together in the response.
+        return ipmi::sel::remapSensorIdentity(
+            record.generatorID, getSensorNumberFromPath(selEntry.sensorPath));
     }
     catch (const std::exception&)
     {
-        return DEFALUT_SENSOR_NUMBER;
+        return {record.generatorID, DEFALUT_SENSOR_NUMBER};
     }
 }
 
@@ -812,7 +814,9 @@ ipmi::RspType<uint16_t, // Next Record ID
     }
 
     ipmi::sel::GetSELEntryResponse record{0, iter->second.record};
-    record.event.eventRecord.sensorNum = getSelSensorNumber(iter->second);
+    const auto identity = getSelSensorIdentity(iter->second);
+    record.event.eventRecord.sensorNum = identity.number;
+    record.event.eventRecord.generatorID = identity.generator;
 
     // Identify the next SEL record ID
     ++iter;
