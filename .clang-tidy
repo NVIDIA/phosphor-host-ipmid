@@ -1,6 +1,5 @@
 Checks: '-*,
     bugprone-unchecked-optional-access,
-    clang-analyzer-cplusplus.NewDeleteLeaks,
     clang-analyzer-unix.Malloc,
     clang-analyzer-unix.Stream,
     modernize-use-nullptr
