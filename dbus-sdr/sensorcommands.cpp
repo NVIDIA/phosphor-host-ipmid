@@ -773,11 +773,12 @@ std::string algoStringShortner(const std::string& input)
     std::vector<std::string> words;
     std::vector<std::string> subWords;
     std::vector<size_t> delimiterPositions;
-    std::string delimiters = "_ -"; // Add more delimiters as needed
+    auto isDelimiter = [](char c) {
+        return c == '_' || c == ' ' || c == '-'; // Add more as needed
+    };
     int allowed_min_char_length = FULL_RECORD_ID_STR_MAX_LENGTH;
     // Step 1: Split the given name into sub words using predefined delimiters
-    boost::split(words, input, boost::is_any_of(delimiters),
-                 boost::token_compress_on);
+    boost::split(words, input, isDelimiter, boost::token_compress_on);
 
     for (size_t i = 0; i < words.size(); i++)
     {

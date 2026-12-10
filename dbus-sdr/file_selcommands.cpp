@@ -349,7 +349,7 @@ ipmi::RspType<uint16_t,                   // Next Record ID
     entry.remove_prefix(entryStart);
     // Use split to separate the entry into its fields
     std::vector<std::string> targetEntryFields;
-    boost::split(targetEntryFields, entry, boost::is_any_of(","),
+    boost::split(targetEntryFields, entry, [](char c) { return c == ','; },
                  boost::token_compress_on);
     if (targetEntryFields.size() < 3)
     {
