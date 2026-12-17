@@ -253,8 +253,8 @@ static bool ensureFruDiscovery(const ipmi::Context::ptr& ctx)
     return fruDiscovery.ready();
 }
 
-std::pair<ipmi::Cc, std::vector<uint8_t>> getFru(ipmi::Context::ptr ctx,
-                                                 uint8_t devId)
+std::pair<ipmi::Cc, std::vector<uint8_t>> getFru(
+    ipmi::Context::ptr ctx, uint8_t devId, bool forWrite = false)
 {
     if (!ensureFruDiscovery(ctx))
     {
@@ -290,6 +290,22 @@ std::pair<ipmi::Cc, std::vector<uint8_t>> getFru(ipmi::Context::ptr ctx,
     if (revision != fruDiscovery.revision())
     {
         return {ipmi::ccBusy, {}};
+    }
+
+    // A partial write owns fruCache until the timer commits it. Check
+    // after the D-Bus yield as another command may have started a write.
+    if (writeTimer && writeTimer->isRunning())
+    {
+        if (bus == writeBus && address == writeAddr)
+        {
+            return {ipmi::ccSuccess, fruCache};
+        }
+        if (forWrite)
+        {
+            return {ipmi::ccBusy, {}};
+        }
+        // Serve other reads without replacing the pending data or target.
+        return {ipmi::ccSuccess, std::move(fru)};
     }
 
     cacheBus = bus;
@@ -770,7 +786,7 @@ ipmi::RspType<uint8_t> ipmiStorageWriteFruData(
 
     size_t writeLen = dataToWrite.size();
 
-    auto [status, fru] = getFru(ctx, fruDeviceId);
+    auto [status, fru] = getFru(ctx, fruDeviceId, /*forWrite=*/true);
     if (status != ipmi::ccSuccess)
     {
         return ipmi::response(status);
