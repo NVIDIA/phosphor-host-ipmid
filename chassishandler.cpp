@@ -1038,143 +1038,116 @@ const std::map<DbusValue, IpmiValue> dbusToIpmi = {
 static constexpr uint8_t noChange = 0x03;
 static constexpr uint8_t allSupport = 0x01 | 0x02 | 0x04;
 
-/* helper function for Get Chassis Status Command
- */
-std::optional<uint2_t> getPowerRestorePolicy()
+/** @brief Read the cached settings object's power restore policy. */
+std::optional<uint2_t> getPowerRestorePolicy(ipmi::Context::ptr& ctx)
 {
-    uint2_t restorePolicy = 0;
     using namespace chassis::internal;
-
     settings::Objects& objects = cache::getObjects();
-
+    const auto powerRestoreSetting =
+        objects.map.at(ControlPowerRestorePolicy::interface).front();
+    std::string error;
     try
     {
-        const auto& powerRestoreSetting =
-            objects.map.at(ControlPowerRestorePolicy::interface).front();
-        const auto& powerRestoreSettingService =
-            objects.serviceMap.at(powerRestoreSetting);
-        ipmi::Value result = ipmi::getDbusProperty(
-            *getSdBus(), powerRestoreSettingService, powerRestoreSetting,
+        const auto service = objects.serviceMap.at(powerRestoreSetting);
+        std::string policy;
+        auto ec = ipmi::getDbusProperty(
+            ctx, service, powerRestoreSetting,
             ControlPowerRestorePolicy::interface,
-            ControlPowerRestorePolicy::property_names::power_restore_policy);
-        auto powerRestore = RestorePolicy::convertPolicyFromString(
-            std::get<std::string>(result));
-        restorePolicy = dbusToIpmi.at(powerRestore);
+            ControlPowerRestorePolicy::property_names::power_restore_policy,
+            policy);
+        if (!ec)
+        {
+            return uint2_t{
+                dbusToIpmi.at(RestorePolicy::convertPolicyFromString(policy))};
+        }
+        error = ec.message();
     }
     catch (const std::exception& e)
     {
-        lg2::error(
-            "Failed to fetch pgood property ({PATH}/{INTERFACE}): {ERROR}",
-            "PATH",
-            objects.map.at(ControlPowerRestorePolicy::interface).front(),
-            "INTERFACE", ControlPowerRestorePolicy::interface, "ERROR", e);
-        cache::objectsPtr.reset();
+        error = e.what();
+    }
+    lg2::error("Failed to fetch pgood property ({PATH}/{INTERFACE}): {ERROR}",
+               "PATH", powerRestoreSetting, "INTERFACE",
+               ControlPowerRestorePolicy::interface, "ERROR", error);
+    cache::objectsPtr.reset();
+    return std::nullopt;
+}
+
+/** @brief Resolve the service and read its power property. */
+template <typename T>
+static boost::system::error_code getPowerProperty(
+    ipmi::Context::ptr& ctx, const std::string& path, const std::string& intf,
+    const std::string& property, T& value)
+{
+    std::string service;
+    auto ec = ipmi::getService(ctx, intf, path, service);
+    if (ec)
+    {
+        return ec;
+    }
+    return ipmi::getDbusProperty(ctx, service, path, intf, property, value);
+}
+
+/** @brief Read the chassis power state, falling back to legacy pgood. */
+std::optional<bool> getPowerStatus(ipmi::Context::ptr& ctx)
+{
+    constexpr const char* chassisStatePath =
+        "/xyz/openbmc_project/state/chassis0";
+    std::string powerState;
+    auto ec = getPowerProperty(
+        ctx, chassisStatePath, ChassisState::interface,
+        ChassisState::property_names::current_power_state, powerState);
+    if (!ec)
+    {
+        return powerState.ends_with(".On") ||
+               powerState.ends_with(".TransitioningToOff");
+    }
+
+    constexpr const char* legacyPwrCtrlObj = "/org/openbmc/control/power0";
+    constexpr const char* legacyPwrCtrlIntf = "org.openbmc.control.Power";
+    int pgood = 0;
+    ec = getPowerProperty(ctx, legacyPwrCtrlObj, legacyPwrCtrlIntf, "pgood",
+                          pgood);
+    if (ec)
+    {
+        lg2::error("Failed to fetch pgood property: {ERROR}", "ERROR",
+                   ec.message());
         return std::nullopt;
     }
-    return std::make_optional(restorePolicy);
+    return static_cast<bool>(pgood);
 }
 
-/*
- * getPowerStatus
- * helper function for Get Chassis Status Command
- * return - optional value for pgood (no value on error)
- */
-std::optional<bool> getPowerStatus()
-{
-    bool powerGood = false;
-    std::shared_ptr<sdbusplus::asio::connection> busp = getSdBus();
-    try
-    {
-        constexpr const char* chassisStatePath =
-            "/xyz/openbmc_project/state/chassis0";
-        auto service =
-            ipmi::getService(*busp, ChassisState::interface, chassisStatePath);
-
-        ipmi::Value powerState = ipmi::getDbusProperty(
-            *busp, service, chassisStatePath, ChassisState::interface,
-            ChassisState::property_names::current_power_state);
-        std::string powerStateStr = std::get<std::string>(powerState);
-        if (powerStateStr.ends_with(".On") ||
-            powerStateStr.ends_with(".TransitioningToOff"))
-        {
-            powerGood = true;
-        }
-    }
-    catch (const std::exception& e)
-    {
-        try
-        {
-            // FIXME: some legacy modules use the older path; try that next
-            constexpr const char* legacyPwrCtrlObj =
-                "/org/openbmc/control/power0";
-            constexpr const char* legacyPwrCtrlIntf =
-                "org.openbmc.control.Power";
-            auto service =
-                ipmi::getService(*busp, legacyPwrCtrlIntf, legacyPwrCtrlObj);
-
-            ipmi::Value variant = ipmi::getDbusProperty(
-                *busp, service, legacyPwrCtrlObj, legacyPwrCtrlIntf, "pgood");
-            powerGood = static_cast<bool>(std::get<int>(variant));
-        }
-        catch (const std::exception& e)
-        {
-            lg2::error("Failed to fetch pgood property: {ERROR}", "ERROR", e);
-            return std::nullopt;
-        }
-    }
-    return std::make_optional(powerGood);
-}
-
-/*
- * getACFailStatus
- * helper function for Get Chassis Status Command
- * return - bool value for ACFail (false on error)
- */
-bool getACFailStatus()
+/** @brief Read the AC failure flag, defaulting to false on error. */
+bool getACFailStatus(ipmi::Context::ptr& ctx)
 {
     constexpr const char* powerControlObj =
         "/xyz/openbmc_project/Chassis/Control/Power0";
     bool acFail = false;
-    std::shared_ptr<sdbusplus::asio::connection> bus = getSdBus();
-    try
-    {
-        auto service = ipmi::getService(
-            *bus, ChassisControlPower::interface, powerControlObj);
-
-        ipmi::Value variant = ipmi::getDbusProperty(
-            *bus, service, powerControlObj, ChassisControlPower::interface,
-            "PFail");
-        acFail = std::get<bool>(variant);
-    }
-    catch (const std::exception& e)
+    auto ec = getPowerProperty(
+        ctx, powerControlObj, ChassisControlPower::interface, "PFail", acFail);
+    if (ec)
     {
         lg2::error(
             "Failed to fetch PFail property ({PATH}/{INTERFACE}): {ERROR}",
             "PATH", powerControlObj, "INTERFACE",
-            ChassisControlPower::interface, "ERROR", e);
+            ChassisControlPower::interface, "ERROR", ec.message());
     }
     return acFail;
 }
 
-bool isLastPowerOnViaIPMI()
+/** @brief Check whether the host restart cause was an IPMI command. */
+bool isLastPowerOnViaIPMI(ipmi::Context::ptr& ctx)
 {
-    std::shared_ptr<sdbusplus::asio::connection> bus = getSdBus();
-    try
-    {
-        auto service = ipmi::getService(*bus, hostStateIntf, hostStatePath);
-        ipmi::Value PowerCause = ipmi::getDbusProperty(
-            *bus, service, hostStatePath, hostStateIntf, "RestartCause");
-        if (std::get<std::string>(PowerCause) == IPMICommand)
-        {
-            return true;
-        }
-    }
-    catch (const std::exception& e)
+    std::string cause;
+    auto ec = getPowerProperty(
+        ctx, hostStatePath, hostStateIntf, "RestartCause", cause);
+    if (ec)
     {
         log<level::ERR>("Fail to get RestartCause property",
-                        entry("ERROR=%s", e.what()));
+                        entry("ERROR=%s", ec.message().c_str()));
+        return false;
     }
-    return false;
+    return cause == IPMICommand;
 }
 } // namespace power_policy
 
@@ -1326,8 +1299,8 @@ ipmi::RspType<bool,    // Power is on
 {
     using namespace chassis::internal;
     std::optional<uint2_t> restorePolicy =
-        power_policy::getPowerRestorePolicy();
-    std::optional<bool> powerGood = power_policy::getPowerStatus();
+        power_policy::getPowerRestorePolicy(ctx);
+    std::optional<bool> powerGood = power_policy::getPowerStatus(ctx);
     if (!restorePolicy || !powerGood)
     {
         return ipmi::responseUnspecifiedError();
@@ -1358,7 +1331,7 @@ ipmi::RspType<bool,    // Power is on
         resetButtonDisabled = *resetButtonReading;
     }
 
-    bool powerDownAcFailed = power_policy::getACFailStatus();
+    bool powerDownAcFailed = power_policy::getACFailStatus(ctx);
 
     bool chassisIntrusionActive = false;
     std::optional<bool> chassisIntrusionStatus = getChassisIntrusionStatus(ctx);
@@ -1376,7 +1349,7 @@ ipmi::RspType<bool,    // Power is on
     constexpr bool powerDownOverload = false;
     constexpr bool powerDownInterlock = false;
     constexpr bool powerDownPowerFault = false;
-    bool powerStatusIPMI = power_policy::isLastPowerOnViaIPMI();
+    bool powerStatusIPMI = power_policy::isLastPowerOnViaIPMI(ctx);
     constexpr bool frontPanelLockoutActive = false;
     constexpr bool driveFault = false;
     constexpr bool coolingFanFault = false;
@@ -1537,7 +1510,7 @@ ipmi::RspType<> ipmiChassisControl(ipmi::Context::ptr& ctx,
             break;
         case cmdPowerCycle:
         {
-            auto powerState = power_policy::getPowerStatus();
+            auto powerState = power_policy::getPowerStatus(ctx);
 
             if (powerState == std::nullopt)
             {
