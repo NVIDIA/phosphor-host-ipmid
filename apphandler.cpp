@@ -656,7 +656,7 @@ ipmi::RspType<uint8_t,  // Device ID
             lg2::error("error message: {ERROR}", "ERROR", e);
         }
 
-        if (r >= 0)
+        if (r >= 0 && (!haveBMCVersion || !dev_id_initialized))
         {
             // bit7 identifies if the device is available
             // 0=normal operation
@@ -743,14 +743,16 @@ ipmi::RspType<uint8_t,  // Device ID
     }
 
     // Set availability to the actual current BMC state
-    devId.fw[0] &= ipmiDevIdFw1Mask;
-    if (!getCurrentBmcStateWithFallback(ctx, defaultActivationSetting))
+    const bool available =
+        getCurrentBmcStateWithFallback(ctx, defaultActivationSetting);
+    uint8_t fwMajor = devId.fw[0] & ipmiDevIdFw1Mask;
+    if (!available)
     {
-        devId.fw[0] |= (1 << ipmiDevIdStateShift);
+        fwMajor |= (1 << ipmiDevIdStateShift);
     }
 
     return ipmi::responseSuccess(
-        devId.id, devId.revision, devId.fw[0], devId.fw[1], devId.ipmiVer,
+        devId.id, devId.revision, fwMajor, devId.fw[1], devId.ipmiVer,
         devId.addnDevSupport, devId.manufId, devId.prodId, devId.aux);
 }
 
