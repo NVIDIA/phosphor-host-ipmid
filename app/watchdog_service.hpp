@@ -1,7 +1,10 @@
 #pragma once
-#include <ipmid/utils.hpp>
+
 #include <sdbusplus/bus.hpp>
 #include <xyz/openbmc_project/State/Watchdog/server.hpp>
+
+#include <cstdint>
+#include <string>
 
 /** @class WatchdogService
  *  @brief Access to the running OpenBMC watchdog implementation.
@@ -101,8 +104,6 @@ class WatchdogService
   private:
     /** @brief sdbusplus handle */
     sdbusplus::bus_t bus;
-    /** @brief The name of the mapped host watchdog service */
-    static ipmi::ServiceCache wdService;
 
     /** @brief Gets the value of the property on the host watchdog
      *

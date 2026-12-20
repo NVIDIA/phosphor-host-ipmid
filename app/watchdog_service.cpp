@@ -1,17 +1,22 @@
 #include "watchdog_service.hpp"
 
+#include <systemd/sd-bus.h>
+
 #include <ipmid/api.hpp>
 #include <phosphor-logging/elog-errors.hpp>
 #include <phosphor-logging/elog.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <sdbusplus/bus.hpp>
+#include <sdbusplus/exception.hpp>
 #include <sdbusplus/message.hpp>
 #include <xyz/openbmc_project/Common/error.hpp>
 #include <xyz/openbmc_project/State/Watchdog/server.hpp>
 
 #include <exception>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 using phosphor::logging::elog;
 using phosphor::logging::entry;
@@ -21,18 +26,29 @@ using sdbusplus::common::xyz::openbmc_project::state::convertForMessage;
 using sdbusplus::error::xyz::openbmc_project::common::InternalFailure;
 using sdbusplus::server::xyz::openbmc_project::state::Watchdog;
 
+static constexpr auto wdService = "xyz.openbmc_project.Watchdog";
 static constexpr auto wdPath = "/xyz/openbmc_project/watchdog/host0";
 static constexpr auto propIntf = "org.freedesktop.DBus.Properties";
 
-ipmi::ServiceCache WatchdogService::wdService(Watchdog::interface, wdPath);
+/** @brief Propagate a missing watchdog owner to the IPMI handler. */
+static void rethrowIfNoOwner(const std::exception& e)
+{
+    const auto* error =
+        dynamic_cast<const sdbusplus::exception::SdBusError*>(&e);
+    if (error &&
+        sd_bus_error_has_names(error->get_error(), SD_BUS_ERROR_SERVICE_UNKNOWN,
+                               SD_BUS_ERROR_NAME_HAS_NO_OWNER))
+    {
+        throw;
+    }
+}
 
 WatchdogService::WatchdogService() : bus(ipmid_get_sd_bus_connection()) {}
 
 void WatchdogService::resetTimeRemaining(bool enableWatchdog)
 {
-    bool wasValid = wdService.isValid(bus);
-    auto request =
-        wdService.newMethodCall(bus, Watchdog::interface, "ResetTimeRemaining");
+    auto request = bus.new_method_call(
+        wdService, wdPath, Watchdog::interface, "ResetTimeRemaining");
     request.append(enableWatchdog);
     try
     {
@@ -40,12 +56,7 @@ void WatchdogService::resetTimeRemaining(bool enableWatchdog)
     }
     catch (const std::exception& e)
     {
-        wdService.invalidate();
-        if (wasValid)
-        {
-            // Retry the request once in case the cached service was stale
-            return resetTimeRemaining(enableWatchdog);
-        }
+        rethrowIfNoOwner(e);
         lg2::error("WatchdogService: Method error resetting time remaining, "
                    "ENABLE_WATCHDOG: {ENABLE_WATCHDOG}, ERROR: {ERROR}",
                    "ENABLE_WATCHDOG", enableWatchdog, "ERROR", e);
@@ -55,8 +66,7 @@ void WatchdogService::resetTimeRemaining(bool enableWatchdog)
 
 WatchdogService::Properties WatchdogService::getProperties()
 {
-    bool wasValid = wdService.isValid(bus);
-    auto request = wdService.newMethodCall(bus, propIntf, "GetAll");
+    auto request = bus.new_method_call(wdService, wdPath, propIntf, "GetAll");
     request.append(Watchdog::interface);
 
     std::map<std::string, std::variant<bool, uint64_t, std::string>> properties;
@@ -67,12 +77,7 @@ WatchdogService::Properties WatchdogService::getProperties()
     }
     catch (const std::exception& e)
     {
-        wdService.invalidate();
-        if (wasValid)
-        {
-            // Retry the request once in case the cached service was stale
-            return getProperties();
-        }
+        rethrowIfNoOwner(e);
         lg2::error("WatchdogService: Method error getting properties: {ERROR}",
                    "ERROR", e);
         elog<InternalFailure>();
@@ -111,8 +116,7 @@ WatchdogService::Properties WatchdogService::getProperties()
 template <typename T>
 T WatchdogService::getProperty(const std::string& key)
 {
-    bool wasValid = wdService.isValid(bus);
-    auto request = wdService.newMethodCall(bus, propIntf, "Get");
+    auto request = bus.new_method_call(wdService, wdPath, propIntf, "Get");
     request.append(Watchdog::interface, key);
     try
     {
@@ -123,12 +127,7 @@ T WatchdogService::getProperty(const std::string& key)
     }
     catch (const std::exception& e)
     {
-        wdService.invalidate();
-        if (wasValid)
-        {
-            // Retry the request once in case the cached service was stale
-            return getProperty<T>(key);
-        }
+        rethrowIfNoOwner(e);
         lg2::error("WatchdogService: Method error getting {PROPERTY}: {ERROR}",
                    "PROPERTY", key, "ERROR", e);
         elog<InternalFailure>();
@@ -143,8 +142,7 @@ T WatchdogService::getProperty(const std::string& key)
 template <typename T>
 void WatchdogService::setProperty(const std::string& key, const T& val)
 {
-    bool wasValid = wdService.isValid(bus);
-    auto request = wdService.newMethodCall(bus, propIntf, "Set");
+    auto request = bus.new_method_call(wdService, wdPath, propIntf, "Set");
     request.append(Watchdog::interface, key, std::variant<T>(val));
     try
     {
@@ -152,13 +150,7 @@ void WatchdogService::setProperty(const std::string& key, const T& val)
     }
     catch (const std::exception& e)
     {
-        wdService.invalidate();
-        if (wasValid)
-        {
-            // Retry the request once in case the cached service was stale
-            setProperty(key, val);
-            return;
-        }
+        rethrowIfNoOwner(e);
         lg2::error("WatchdogService: Method error setting {PROPERTY}: {ERROR}",
                    "PROPERTY", key, "ERROR", e);
         elog<InternalFailure>();
