@@ -2724,7 +2724,20 @@ ipmi::RspType<ipmi::message::Payload> ipmiChassisGetSysBootOptions(
                 return ipmi::response(rc);
             }
 
-            bootOption = sourceModeDbusToIpmi.at({bootSource, bootMode});
+            // IPMI has no boot device selector for some D-Bus boot sources
+            // (e.g. the UEFI HTTP, Shell, device path and BootNext targets
+            // set over Redfish); report that a response cannot be provided
+            auto bootOptionIt =
+                sourceModeDbusToIpmi.find({bootSource, bootMode});
+            if (bootOptionIt == sourceModeDbusToIpmi.end())
+            {
+                lg2::error("Boot source {SOURCE} with mode {MODE} has no IPMI "
+                           "boot device selector",
+                           "SOURCE", Source::convertSourcesToString(bootSource),
+                           "MODE", Mode::convertModesToString(bootMode));
+                return ipmi::responseResponseError();
+            }
+            bootOption = bootOptionIt->second;
 
             rc = getBootFlag(ctx, "LockKeyboard", lockKeyboard);
             if (rc != ipmi::ccSuccess)
