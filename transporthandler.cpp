@@ -702,6 +702,11 @@ void createVLAN(sdbusplus::bus_t& bus, ChannelParams& params, uint16_t vlan)
 void reconfigureVLAN(sdbusplus::bus_t& bus, ChannelParams& params,
                      uint16_t vlan)
 {
+    if (params.ifPath.empty())
+    {
+        throw ccParamReadOnly;
+    }
+
     // If the VLAN id is unchanged, no reconfiguration is needed
     uint16_t currentVlan = getVLANProperty(bus, params);
     if (currentVlan == vlan)
